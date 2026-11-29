@@ -47,13 +47,6 @@ async function ensureSessionDir(): Promise<void> {
   await fs.mkdir(sessionBaseDir(), { recursive: true, mode: 0o700 });
 }
 
-async function* sessionRecords(readOnly = false): AsyncGenerator<SessionRecord> {
-  if (!readOnly) {
-    await ensureSessionDir();
-  }
-  yield* scanSessionRecords(sessionBaseDir());
-}
-
 async function* sessionCandidates(
   readOnly = false,
   cache = true,
@@ -61,7 +54,7 @@ async function* sessionCandidates(
   if (!readOnly) {
     await ensureSessionDir();
   }
-  yield* scanSessionCandidates(sessionBaseDir(), { cache, refresh: !readOnly });
+  yield* scanSessionCandidates(sessionBaseDir(), { cache, refresh: cache && !readOnly });
 }
 
 type Selection = (
@@ -269,7 +262,7 @@ export async function listSessionsForAgent(agentCommand: string): Promise<Sessio
 async function collectSessionRecords(agentCommand?: string): Promise<SessionRecord[]> {
   const scope = agentCommand === undefined ? undefined : agentScope(agentCommand);
   const records: SessionRecord[] = [];
-  for await (const record of sessionRecords(true)) {
+  for await (const record of scanSessionRecords(sessionBaseDir())) {
     if (scope === undefined || scope.has(record.agentCommand)) {
       records.push(record);
     }
@@ -386,7 +379,7 @@ export async function pruneSessions(options: PruneOptions = {}): Promise<PruneRe
     options.before ??
     (options.olderThanMs != null ? new Date(Date.now() - options.olderThanMs) : undefined);
 
-  const records = await loadPrunableRecords(cutoff, options.agentCommand);
+  const records = await loadPrunableRecords(cutoff, options.agentCommand, options.dryRun);
 
   if (options.dryRun) {
     return { pruned: records, bytesFreed: 0, dryRun: true };
@@ -428,11 +421,12 @@ function isPruneCandidate(
 async function loadPrunableRecords(
   cutoff: Date | undefined,
   agentCommand: string | undefined,
+  readOnly: boolean | undefined,
 ): Promise<SessionRecord[]> {
   const records: SessionRecord[] = [];
   const cutoffIso = cutoff?.toISOString();
   const scope = agentCommand === undefined ? undefined : agentScope(agentCommand);
-  for await (const candidate of sessionCandidates()) {
+  for await (const candidate of sessionCandidates(readOnly)) {
     if (isPruneCandidate(candidate, scope) && isBeforeCutoff(candidate, cutoffIso)) {
       // A record rewritten since the scan stays; the next prune judges its new bytes.
       const record = await candidate.load();
