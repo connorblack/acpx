@@ -13,7 +13,7 @@ import type {
 import { SESSION_RECORD_SCHEMA } from "../../types.js";
 import { defaultSessionEventLog } from "../event-log.js";
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
+export function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return undefined;
   }
@@ -276,7 +276,7 @@ function isToolUse(raw: unknown): boolean {
   );
 }
 
-function hasStringFields(record: Record<string, unknown>, keys: readonly string[]): boolean {
+export function hasStringFields(record: Record<string, unknown>, keys: readonly string[]): boolean {
   return keys.every((key) => typeof record[key] === "string");
 }
 

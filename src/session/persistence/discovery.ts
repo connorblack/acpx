@@ -5,7 +5,7 @@ import { assertPersistedKeyPolicy } from "../../persisted-key-policy.js";
 import { writePrivateJsonFile } from "../../state-files.js";
 import type { SessionRecord } from "../../types.js";
 import { safeSessionId } from "../event-log.js";
-import { parseSessionRecord } from "./parse.js";
+import { asRecord, hasStringFields, parseSessionRecord } from "./parse.js";
 
 const DISCOVERY_BATCH_SIZE = 4;
 const LOOKUP_DIRECTORY = "lookup";
@@ -36,7 +36,7 @@ export type ScanOptions = {
   refresh: boolean;
 };
 
-type CanonicalRead = { record: SessionRecord | undefined; fingerprint: string };
+type CanonicalRead = { record: SessionRecord; fingerprint: string };
 
 type PersistedLookup = {
   acpx_record_id: string;
@@ -113,8 +113,8 @@ async function candidateFor(
   const recordPath = path.join(sessionDir, file);
   if (options.cache) {
     const cached = await cachedCandidate(recordPath, lookupFilePath(sessionDir, file));
-    if (cached !== undefined) {
-      return cached ?? undefined;
+    if (cached) {
+      return cached;
     }
   }
   const read = await readCanonical(recordPath);
@@ -126,23 +126,24 @@ async function candidateFor(
     await writeLookup(lookupFilePath(sessionDir, file), read).catch(() => undefined);
   }
   const { record } = read;
-  return record ? { ...lookupOf(record), load: () => Promise.resolve(record) } : undefined;
+  return { ...record, load: () => Promise.resolve(record) };
 }
 
-/** null: the record is gone or its current bytes are not a record; undefined: no valid entry. */
 async function cachedCandidate(
   recordPath: string,
   lookupPath: string,
-): Promise<SessionCandidate | null | undefined> {
-  let fingerprint: string;
-  try {
-    fingerprint = fingerprintOf(await fs.stat(recordPath, { bigint: true }));
-  } catch {
-    return null;
+): Promise<SessionCandidate | undefined> {
+  const [stat, payload] = await Promise.all([
+    fs.stat(recordPath, { bigint: true }).catch(() => undefined),
+    fs.readFile(lookupPath, "utf8").catch(() => undefined),
+  ]);
+  if (!stat || payload === undefined) {
+    return undefined;
   }
-  const lookup = await readLookup(lookupPath, fingerprint);
+  const fingerprint = fingerprintOf(stat);
+  const lookup = readLookup(payload, fingerprint);
   if (!lookup) {
-    return lookup;
+    return undefined;
   }
   return { ...lookup, load: () => loadUnchanged(recordPath, fingerprint) };
 }
@@ -165,7 +166,8 @@ async function readCanonical(recordPath: string): Promise<CanonicalRead | undefi
   }
   try {
     const fingerprint = fingerprintOf(await handle.stat({ bigint: true }));
-    return { record: parseOwnedRecord(recordPath, await handle.readFile("utf8")), fingerprint };
+    const record = parseOwnedRecord(recordPath, await handle.readFile("utf8"));
+    return record ? { record, fingerprint } : undefined;
   } catch {
     return undefined;
   } finally {
@@ -190,24 +192,11 @@ function fingerprintOf(stat: BigIntStats): string {
   return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`;
 }
 
-function lookupOf(record: SessionRecord): SessionLookup {
-  return {
-    acpxRecordId: record.acpxRecordId,
-    acpSessionId: record.acpSessionId,
-    agentCommand: record.agentCommand,
-    cwd: record.cwd,
-    name: record.name,
-    closed: record.closed,
-    closedAt: record.closedAt,
-    lastUsedAt: record.lastUsedAt,
-  };
-}
-
 async function writeLookup(lookupPath: string, read: CanonicalRead): Promise<void> {
   const value = {
     schema: LOOKUP_SCHEMA,
     file_fingerprint: read.fingerprint,
-    record: read.record ? persistedLookupOf(read.record) : null,
+    record: persistedLookupOf(read.record),
   };
   assertPersistedKeyPolicy(value);
   await writePrivateJsonFile(lookupPath, value);
@@ -226,21 +215,17 @@ function persistedLookupOf(record: SessionRecord): PersistedLookup {
   };
 }
 
-/** null: the entry records that these bytes are not a record; undefined: no valid entry. */
-async function readLookup(
-  lookupPath: string,
-  fingerprint: string,
-): Promise<SessionLookup | null | undefined> {
+function readLookup(payload: string, fingerprint: string): SessionLookup | undefined {
   let entry: Record<string, unknown> | undefined;
   try {
-    entry = asObject(JSON.parse(await fs.readFile(lookupPath, "utf8")) as unknown);
+    entry = asRecord(JSON.parse(payload) as unknown);
   } catch {
     return undefined;
   }
   if (entry?.schema !== LOOKUP_SCHEMA || entry.file_fingerprint !== fingerprint) {
     return undefined;
   }
-  return entry.record === null ? null : lookupFromDisk(asObject(entry.record));
+  return lookupFromDisk(asRecord(entry.record));
 }
 
 function lookupFromDisk(value: Record<string, unknown> | undefined): SessionLookup | undefined {
@@ -262,14 +247,8 @@ function lookupFromDisk(value: Record<string, unknown> | undefined): SessionLook
 function isPersistedLookup(value: Record<string, unknown>): value is PersistedLookup {
   const required = ["acpx_record_id", "acp_session_id", "agent_command", "cwd", "last_used_at"];
   return (
-    required.every((key) => typeof value[key] === "string") &&
+    hasStringFields(value, required) &&
     typeof value.closed === "boolean" &&
     ["name", "closed_at"].every((key) => value[key] === undefined || typeof value[key] === "string")
   );
-}
-
-function asObject(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
 }
