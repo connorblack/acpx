@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { sessionBaseDir } from "../src/session/event-log.js";
 import { findSession, pruneSessions, writeSessionRecord } from "../src/session/persistence.js";
+import { lookupFilePath } from "../src/session/persistence/discovery.js";
 import type { SessionRecord } from "../src/types.js";
 import { makeSessionRecord, sessionFilePath, withTempHome } from "./runtime-test-helpers.js";
 
@@ -29,8 +31,8 @@ async function withNamedRecords(
   });
 }
 
-function countRecordOpens(t: TestContext, home: string): () => number {
-  const sessions = path.join(home, ".acpx", "sessions") + path.sep;
+function countRecordOpens(t: TestContext): () => number {
+  const sessions = sessionBaseDir() + path.sep;
   let opens = 0;
   const open = fs.open.bind(fs);
   t.mock.method(fs, "open", (file: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
@@ -44,9 +46,9 @@ function countRecordOpens(t: TestContext, home: string): () => number {
 }
 
 test("a name lookup after a scan parses only the record it returns", async (t) => {
-  await withNamedRecords(async (home, [first, second]) => {
+  await withNamedRecords(async (_home, [first, second]) => {
     assert.equal((await findSession({ ...first, name: first.name }))?.acpxRecordId, "first");
-    const opens = countRecordOpens(t, home);
+    const opens = countRecordOpens(t);
     assert.equal((await findSession({ ...second, name: second.name }))?.acpxRecordId, "second");
     assert.equal(opens(), 1);
   });
@@ -64,11 +66,11 @@ test("a lookup misses no record an older writer rewrote in place", async () => {
 });
 
 test("prune removes a record's lookup entry with the record", async () => {
-  await withNamedRecords(async (home, [first]) => {
+  await withNamedRecords(async (_home, [first]) => {
     first.closed = true;
     await writeSessionRecord(first);
     await findSession({ ...first, name: first.name, includeClosed: true });
-    const entry = path.join(home, ".acpx", "sessions", "lookup", "first.json");
+    const entry = lookupFilePath(sessionBaseDir(), "first.json");
     assert.ok(await fs.stat(entry));
     assert.deepEqual(
       (await pruneSessions()).pruned.map((record) => record.acpxRecordId),
@@ -79,11 +81,43 @@ test("prune removes a record's lookup entry with the record", async () => {
 });
 
 test("a read-only lookup writes no lookup entries", async () => {
-  await withNamedRecords(async (home, [first]) => {
+  await withNamedRecords(async (_home, [first]) => {
     const found = await findSession({ ...first, name: first.name, readOnly: true });
     assert.equal(found?.acpxRecordId, "first");
-    await assert.rejects(fs.stat(path.join(home, ".acpx", "sessions", "lookup")), {
+    await assert.rejects(fs.stat(path.dirname(lookupFilePath(sessionBaseDir(), "first.json"))), {
       code: "ENOENT",
     });
+  });
+});
+
+test("a lookup retries when the selected record changes before loading", async (t) => {
+  await withNamedRecords(async (home, [first]) => {
+    assert.equal((await findSession(first))?.name, "first");
+    const recordPath = sessionFilePath(home, first.acpxRecordId);
+    const open = fs.open.bind(fs);
+    let rewritten = false;
+    t.mock.method(fs, "open", async (file: Parameters<typeof fs.open>[0], ...rest: unknown[]) => {
+      if (String(file) === recordPath && !rewritten) {
+        rewritten = true;
+        await writeSessionRecord({ ...first, name: "renamed" });
+      }
+      return await (open as (...args: unknown[]) => ReturnType<typeof fs.open>)(file, ...rest);
+    });
+    assert.equal(await findSession(first), undefined);
+    assert.equal((await findSession({ ...first, name: "renamed" }))?.acpxRecordId, "first");
+  });
+});
+
+test("a prune dry run writes no lookup entries", async () => {
+  await withNamedRecords(async (_home, [first]) => {
+    first.closed = true;
+    await writeSessionRecord(first);
+    const lookupDir = path.dirname(lookupFilePath(sessionBaseDir(), "first.json"));
+    await assert.rejects(fs.stat(lookupDir), { code: "ENOENT" });
+    assert.deepEqual(
+      (await pruneSessions({ dryRun: true })).pruned.map((record) => record.acpxRecordId),
+      ["first"],
+    );
+    await assert.rejects(fs.stat(lookupDir), { code: "ENOENT" });
   });
 });
