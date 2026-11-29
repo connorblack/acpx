@@ -8,11 +8,20 @@ import { assertPersistedKeyPolicy } from "../../persisted-key-policy.js";
 import { writePrivateJsonFile } from "../../state-files.js";
 import type { SessionRecord } from "../../types.js";
 import { safeSessionId, sessionBaseDir } from "../event-log.js";
-import { scanSessionRecords } from "./discovery.js";
+import {
+  lookupFilePath,
+  scanSessionCandidates,
+  scanSessionRecords,
+  type SessionCandidate,
+  type SessionLookup,
+} from "./discovery.js";
 import { parseSessionRecord } from "./parse.js";
 import { serializeSessionRecordForDisk } from "./serialize.js";
 
 export const DEFAULT_HISTORY_LIMIT = 20;
+
+/** Selections that may retry when a cached choice's record changes before it loads. */
+const CACHED_SELECTION_ATTEMPTS = 3;
 
 type FindSessionOptions = {
   agentCommand: string;
@@ -45,6 +54,41 @@ async function* sessionRecords(readOnly = false): AsyncGenerator<SessionRecord> 
   yield* scanSessionRecords(sessionBaseDir());
 }
 
+async function* sessionCandidates(
+  readOnly = false,
+  cache = true,
+): AsyncGenerator<SessionCandidate> {
+  if (!readOnly) {
+    await ensureSessionDir();
+  }
+  yield* scanSessionCandidates(sessionBaseDir(), { cache, refresh: !readOnly });
+}
+
+type Selection = (
+  candidates: AsyncIterable<SessionCandidate>,
+) => Promise<SessionCandidate | undefined>;
+
+/**
+ * Returns the record whose bytes the selection chose. A cached choice whose file changed before it
+ * loaded selects again; the last attempt parses every record, as discovery did before lookup entries.
+ */
+async function selectRecord(
+  select: Selection,
+  readOnly = false,
+): Promise<SessionRecord | undefined> {
+  for (let attempt = 1; attempt <= CACHED_SELECTION_ATTEMPTS; attempt++) {
+    const choice = await select(sessionCandidates(readOnly, attempt < CACHED_SELECTION_ATTEMPTS));
+    if (!choice) {
+      return undefined;
+    }
+    const record = await choice.load();
+    if (record) {
+      return record;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Commands a scoped query matches: the query itself, plus the current built-in
  * command when the query is an earlier built-in default (records under it are
@@ -55,7 +99,7 @@ function agentScope(agentCommand: string): ReadonlySet<string> {
 }
 
 function matchesSession(
-  session: SessionRecord,
+  session: SessionLookup,
   scope: ReadonlySet<string>,
   normalizedName: string | undefined,
   includeClosed = false,
@@ -72,7 +116,7 @@ function matchesSession(
   return session.name === normalizedName;
 }
 
-function isNewer(record: SessionRecord, previous: SessionRecord | undefined): boolean {
+function isNewer(record: SessionLookup, previous: SessionLookup | undefined): boolean {
   return !previous || record.lastUsedAt.localeCompare(previous.lastUsedAt) > 0;
 }
 
@@ -101,19 +145,18 @@ export async function resolveSessionRecord(sessionId: string): Promise<SessionRe
     // Fall back to canonical discovery.
   }
 
-  const { exactRecords, suffixRecords } = await findSessionIdMatches(sessionId);
-  if (exactRecords.length === 1) {
-    return exactRecords[0];
-  }
-  if (exactRecords.length > 1) {
-    throw new SessionResolutionError(`Multiple sessions match id: ${sessionId}`);
-  }
-
-  if (suffixRecords.length === 1) {
-    return suffixRecords[0];
-  }
-  if (suffixRecords.length > 1) {
-    throw new SessionResolutionError(`Session id is ambiguous: ${sessionId}`);
+  const record = await selectRecord(async (candidates) => {
+    const { exactRecords, suffixRecords } = await findSessionIdMatches(sessionId, candidates);
+    if (exactRecords.length > 1) {
+      throw new SessionResolutionError(`Multiple sessions match id: ${sessionId}`);
+    }
+    if (exactRecords.length === 0 && suffixRecords.length > 1) {
+      throw new SessionResolutionError(`Session id is ambiguous: ${sessionId}`);
+    }
+    return exactRecords[0] ?? suffixRecords[0];
+  });
+  if (record) {
+    return record;
   }
 
   incrementPerfCounter("session.resolve_miss");
@@ -122,10 +165,11 @@ export async function resolveSessionRecord(sessionId: string): Promise<SessionRe
 
 async function findSessionIdMatches(
   sessionId: string,
-): Promise<{ exactRecords: SessionRecord[]; suffixRecords: SessionRecord[] }> {
-  const exactRecords: SessionRecord[] = [];
-  const suffixRecords: SessionRecord[] = [];
-  for await (const record of sessionRecords()) {
+  candidates: AsyncIterable<SessionCandidate>,
+): Promise<{ exactRecords: SessionCandidate[]; suffixRecords: SessionCandidate[] }> {
+  const exactRecords: SessionCandidate[] = [];
+  const suffixRecords: SessionCandidate[] = [];
+  for await (const record of candidates) {
     if (record.acpxRecordId === sessionId || record.acpSessionId === sessionId) {
       retainMatch(exactRecords, record);
     }
@@ -136,7 +180,7 @@ async function findSessionIdMatches(
   return { exactRecords, suffixRecords };
 }
 
-function retainMatch(matches: SessionRecord[], record: SessionRecord): void {
+function retainMatch(matches: SessionCandidate[], record: SessionCandidate): void {
   if (matches.length < 2) {
     matches.push(record);
   }
@@ -237,17 +281,19 @@ export async function findSession(options: FindSessionOptions): Promise<SessionR
   const normalizedCwd = absolutePath(options.cwd);
   const normalizedName = normalizeName(options.name);
   const scope = agentScope(options.agentCommand);
-  let match: SessionRecord | undefined;
-  for await (const record of sessionRecords(options.readOnly)) {
-    if (
-      record.cwd === normalizedCwd &&
-      matchesSession(record, scope, normalizedName, options.includeClosed) &&
-      isNewer(record, match)
-    ) {
-      match = record;
+  return await selectRecord(async (candidates) => {
+    let match: SessionCandidate | undefined;
+    for await (const record of candidates) {
+      if (
+        record.cwd === normalizedCwd &&
+        matchesSession(record, scope, normalizedName, options.includeClosed) &&
+        isNewer(record, match)
+      ) {
+        match = record;
+      }
     }
-  }
-  return match;
+    return match;
+  }, options.readOnly);
 }
 
 export async function findSessionByDirectoryWalk(
@@ -256,20 +302,22 @@ export async function findSessionByDirectoryWalk(
   const normalizedName = normalizeName(options.name);
   const scope = agentScope(options.agentCommand);
   const directories = walkDirectories(options);
-  let match: SessionRecord | undefined;
-  let distance = Infinity;
-  for await (const record of sessionRecords()) {
-    const candidateDistance = directories.get(record.cwd);
-    if (
-      candidateDistance !== undefined &&
-      matchesSession(record, scope, normalizedName) &&
-      (candidateDistance < distance || (candidateDistance === distance && isNewer(record, match)))
-    ) {
-      match = record;
-      distance = candidateDistance;
+  return await selectRecord(async (candidates) => {
+    let match: SessionCandidate | undefined;
+    let distance = Infinity;
+    for await (const record of candidates) {
+      const candidateDistance = directories.get(record.cwd);
+      if (
+        candidateDistance !== undefined &&
+        matchesSession(record, scope, normalizedName) &&
+        (candidateDistance < distance || (candidateDistance === distance && isNewer(record, match)))
+      ) {
+        match = record;
+        distance = candidateDistance;
+      }
     }
-  }
-  return match;
+    return match;
+  });
 }
 
 function walkDirectories(options: FindSessionByDirectoryWalkOptions): Map<string, number> {
@@ -319,7 +367,7 @@ export type PruneResult = {
   dryRun: boolean;
 };
 
-function closedAtOrLastUsedAt(record: SessionRecord): string {
+function closedAtOrLastUsedAt(record: Pick<SessionLookup, "closedAt" | "lastUsedAt">): string {
   return record.closedAt ?? record.lastUsedAt;
 }
 
@@ -384,15 +432,22 @@ async function loadPrunableRecords(
   const records: SessionRecord[] = [];
   const cutoffIso = cutoff?.toISOString();
   const scope = agentCommand === undefined ? undefined : agentScope(agentCommand);
-  for await (const record of sessionRecords()) {
-    if (isPruneCandidate(record, scope) && isBeforeCutoff(record, cutoffIso)) {
-      records.push(record);
+  for await (const candidate of sessionCandidates()) {
+    if (isPruneCandidate(candidate, scope) && isBeforeCutoff(candidate, cutoffIso)) {
+      // A record rewritten since the scan stays; the next prune judges its new bytes.
+      const record = await candidate.load();
+      if (record) {
+        records.push(record);
+      }
     }
   }
   return records.toSorted((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt));
 }
 
-function isBeforeCutoff(record: SessionRecord, cutoffIso: string | undefined): boolean {
+function isBeforeCutoff(
+  record: Pick<SessionLookup, "closedAt" | "lastUsedAt">,
+  cutoffIso: string | undefined,
+): boolean {
   return !cutoffIso || closedAtOrLastUsedAt(record) < cutoffIso;
 }
 
@@ -404,6 +459,8 @@ async function pruneSessionFiles(
 ): Promise<number> {
   const safeId = safeSessionId(record.acpxRecordId);
   let bytesFreed = await unlinkCountingBytes(path.join(sessionDir, `${safeId}.json`));
+  // The lookup entry is acpx's cache of the record, not session data, so it frees no counted bytes.
+  await fs.rm(lookupFilePath(sessionDir, `${safeId}.json`), { force: true });
   if (includeHistory) {
     for (const name of dirEntries.filter((entry) => isSessionStreamFile(entry, safeId))) {
       bytesFreed += await unlinkCountingBytes(path.join(sessionDir, name));

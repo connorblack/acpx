@@ -54,6 +54,8 @@ async function withIndexedRecords(
         entries,
       }),
     );
+    // Lookup entries now describe these bytes, so each test also proves a stale entry is ignored.
+    await findSession({ agentCommand: "warm-up", cwd: home });
     await run(home, records);
   });
 }
